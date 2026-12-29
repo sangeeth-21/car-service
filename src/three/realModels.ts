@@ -4,8 +4,8 @@ import { MeshoptDecoder } from 'three/addons/libs/meshopt_decoder.module.js'
 
 /** Scans and detailed models in public/models/parts, already turned, centred and sized in metres. */
 export type RealName =
-  | 'air' | 'alternator' | 'battery' | 'clutch-bearing' | 'clutch-cover' | 'clutch-disc' | 'cv' | 'diesel' | 'gearbox' | 'knuckle'
-  | 'muffler' | 'pads' | 'radiator' | 'rim' | 'shoe' | 'spark' | 'turbo' | 'tyre' | 'water-pump'
+  | 'air' | 'alternator' | 'battery' | 'clutch-bearing' | 'clutch-cover' | 'clutch-disc' | 'cv' | 'diesel' | 'knuckle'
+  | 'muffler' | 'pads' | 'radiator' | 'rim' | 'shoe' | 'spark' | 'turbo' | 'tyre'
 
 const loader = new GLTFLoader().setMeshoptDecoder(MeshoptDecoder)
 const loads = new Map<RealName, Promise<void>>()

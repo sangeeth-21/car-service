@@ -1,179 +1,15 @@
 /* oxlint-disable react/only-export-components -- the parts are exported together as one placement table */
-import { useLayoutEffect, useMemo, useRef, type ReactNode } from 'react'
+import type { ReactNode } from 'react'
 import * as THREE from 'three'
-import { RoundedBoxGeometry } from 'three/addons/geometries/RoundedBoxGeometry.js'
-import { toCreasedNormals } from 'three/addons/utils/BufferGeometryUtils.js'
-import { realScene, type RealName } from './realModels'
-import { M, type Finish } from './surfaces'
+import { GearLever, Gearbox } from './Gearbox'
+import type { RealName } from './realModels'
+import { BORES, BallJoint, Belt, Bolt, Box, Clamp, Cyl, Label, Pipe, Plate, Plug, Real, Row, Tube, Turned, bellows, circle, hole, hullOf, ribbed, times, type V3, Bush } from './shapes'
+import type { Finish } from './surfaces'
 import { CORNERS, facing } from './Wheels'
-
-type V3 = [number, number, number]
-type Axis = 'x' | 'y' | 'z' | '-x' | '-z' | '-y'
-
-const TURN: Record<Axis, V3> = {
-  y: [0, 0, 0], '-y': [Math.PI, 0, 0], x: [0, 0, -Math.PI / 2], '-x': [0, 0, Math.PI / 2], z: [Math.PI / 2, 0, 0], '-z': [-Math.PI / 2, 0, 0],
-}
-const times = <T,>(n: number, f: (i: number) => T) => Array.from({ length: n }, (_, i) => f(i))
-/** Points spread evenly on a circle. */
-const circle = (n: number, r: number, start = 0) => times(n, (i) => {
-  const a = start + (i / n) * Math.PI * 2
-  return [Math.cos(a) * r, Math.sin(a) * r, a] as const
-})
-
-/* Building blocks. Turned and pressed pieces have small chamfers, because real edges catch the light. */
-
-const cache = new Map<string, THREE.BufferGeometry>()
-const cached = (key: string, build: () => THREE.BufferGeometry) => {
-  let geometry = cache.get(key)
-  if (!geometry) cache.set(key, geometry = build())
-  return geometry
-}
-
-/** A shape turned on a lathe around its axis. The profile lists radius and height. */
-function Turned({ profile, m, at = [0, 0, 0], axis = 'y', seg = 64 }: { profile: readonly (readonly [number, number])[]; m: Finish; at?: V3; axis?: Axis; seg?: number }) {
-  const geometry = cached(`t${seg}${profile.join()}`, () =>
-    toCreasedNormals(new THREE.LatheGeometry(profile.map(([r, h]) => new THREE.Vector2(Math.max(r, 0.00001), h)), seg), 0.55))
-  return <mesh geometry={geometry} material={M[m]} position={at} rotation={TURN[axis]} />
-}
-
-function Cyl({ r, r2 = r, h, m, at, axis, seg, c = 0.0016 }: { r: number; r2?: number; h: number; m: Finish; at?: V3; axis?: Axis; seg?: number; c?: number }) {
-  const e = Math.min(c, h * 0.25, r * 0.25, r2 * 0.25)
-  return <Turned m={m} at={at} axis={axis} seg={seg} profile={[[0, -h / 2], [r2 - e, -h / 2], [r2, -h / 2 + e], [r, h / 2 - e], [r - e, h / 2], [0, h / 2]]} />
-}
-
-/** An open ring or tube with wall thickness. */
-const Tube = ({ r, wall = 0.003, h, ...rest }: { r: number; wall?: number; h: number; m: Finish; at?: V3; axis?: Axis; seg?: number }) => {
-  const e = Math.min(0.001, wall / 3)
-  const i = r - wall
-  return <Turned {...rest} profile={[[i, -h / 2 + e], [i + e, -h / 2], [r - e, -h / 2], [r, -h / 2 + e], [r, h / 2 - e], [r - e, h / 2], [i + e, h / 2], [i, h / 2 - e], [i, -h / 2 + e]]} />
-}
-
-function Box({ size: [x, y, z], at, r = 0.004, m, turn }: { size: V3; at?: V3; r?: number; m: Finish; turn?: V3 }) {
-  const geometry = cached(`b${x},${y},${z},${r}`, () => new RoundedBoxGeometry(x, y, z, 4, Math.min(r, x / 2.01, y / 2.01, z / 2.01)))
-  return <mesh geometry={geometry} material={M[m]} position={at} rotation={turn} />
-}
-
-function Pipe({ points, r, m, seg = 64 }: { points: V3[]; r: number; m: Finish; seg?: number }) {
-  const geometry = cached(`p${r}${seg}${points.join()}`, () => new THREE.TubeGeometry(new THREE.CatmullRomCurve3(points.map((p) => new THREE.Vector3(...p)), false, 'centripetal'), seg, r, 20))
-  return <mesh geometry={geometry} material={M[m]} />
-}
-
-/** A flat outline with thickness and a rounded edge, lying in the XY plane. */
-function Plate({ id, draw, depth, bevel = 0.002, m, at, turn }: { id: string; draw: (s: THREE.Shape) => void; depth: number; bevel?: number; m: Finish; at?: V3; turn?: V3 }) {
-  const geometry = cached(`e${id}`, () => {
-    const shape = new THREE.Shape()
-    draw(shape)
-    const g = new THREE.ExtrudeGeometry(shape, { depth: depth - bevel * 2, bevelEnabled: bevel > 0, bevelSize: bevel, bevelThickness: bevel, bevelSegments: 3, curveSegments: 32 })
-    return toCreasedNormals(g.translate(0, 0, -depth / 2 + bevel), 0.6)
-  })
-  return <mesh geometry={geometry} material={M[m]} position={at} rotation={turn} />
-}
-const hole = (s: THREE.Shape, x: number, y: number, r: number) => { s.holes.push(new THREE.Path().absarc(x, y, r, 0, Math.PI * 2, true)) }
-
-/** Repeats one box along a line in a single draw call. */
-function Row({ count, size, from, step, m }: { count: number; size: V3; from: V3; step: V3; m: Finish }) {
-  const ref = useRef<THREE.InstancedMesh>(null)
-  const key = [from, step].join()
-  useLayoutEffect(() => {
-    const [x, y, z, dx, dy, dz] = key.split(',').map(Number)
-    const o = new THREE.Matrix4()
-    for (let i = 0; i < count; i++) ref.current!.setMatrixAt(i, o.makeTranslation(x + dx * i, y + dy * i, z + dz * i))
-    ref.current!.instanceMatrix.needsUpdate = true
-    ref.current!.computeBoundingBox()
-    ref.current!.computeBoundingSphere()
-  }, [count, key])
-  return <instancedMesh ref={ref} args={[cached(`r${size.join()}`, () => new THREE.BoxGeometry(...size)), M[m], count]} />
-}
-
-/** Flanged hex bolt. */
-const Bolt = ({ at, axis = 'y', s = 1, m = 'zinc' }: { at: V3; axis?: Axis; s?: number; m?: Finish }) => (
-  <group position={at} rotation={TURN[axis]} scale={s}>
-    <Cyl r={0.0085} r2={0.0092} h={0.002} m={m} at={[0, 0.001, 0]} seg={32} />
-    <Turned m={m} seg={6} profile={[[0, 0.002], [0.0064, 0.002], [0.0064, 0.0072], [0.0052, 0.0082], [0, 0.0082]]} />
-    <Cyl r={0.0032} h={0.001} m={m} at={[0, 0.0084, 0]} seg={20} />
-  </group>
-)
-
-/** Electrical connector with its locking tab and a short sleeve for the wires. */
-const Plug = ({ at, axis = 'y', s = 1 }: { at: V3; axis?: Axis; s?: number }) => (
-  <group position={at} rotation={TURN[axis]} scale={s}>
-    <Box size={[0.026, 0.024, 0.019]} m="plastic" r={0.0025} />
-    <Box size={[0.0285, 0.004, 0.0215]} at={[0, -0.007, 0]} m="plastic" r={0.001} />
-    <Row count={5} size={[0.0014, 0.016, 0.021]} from={[-0.009, 0.002, 0]} step={[0.0045, 0, 0]} m="plastic" />
-    <Box size={[0.009, 0.015, 0.004]} at={[0, 0.003, 0.0115]} m="gloss" r={0.001} />
-    <Turned m="rubber" seg={24} profile={times(9, (i) => [i % 2 ? 0.0062 : 0.0074, 0.012 + i * 0.0022] as const)} />
-  </group>
-)
-
-/** Hose clamp with its screw. */
-const Clamp = ({ r, at, axis = 'y' }: { r: number; at: V3; axis?: Axis }) => (
-  <group position={at} rotation={TURN[axis]}>
-    <Tube r={r + 0.0016} wall={0.0016} h={0.009} m="steel" />
-    <Box size={[0.009, 0.01, 0.016]} at={[r + 0.005, 0, 0]} m="steel" r={0.002} />
-    <Cyl r={0.0036} h={0.022} axis="z" at={[r + 0.006, 0, 0.004]} m="steel" seg={6} />
-  </group>
-)
-
-/** Folded rubber boot between two radii. */
-const bellows = (r1: number, r2: number, length: number, folds: number, depth = 0.006) => times(folds * 2 + 1, (i) => {
-  const t = i / (folds * 2)
-  return [r1 + (r2 - r1) * t + (i % 2 ? -depth : 0), t * length] as const
-})
-
-/** Ribbed belt pulley. */
-const ribbed = (r: number, width: number, ribs = 6) => [
-  [0, -width / 2], [r + 0.002, -width / 2], [r + 0.002, -width / 2 + 0.002],
-  ...times(ribs * 2 + 1, (i) => [r - (i % 2 ? 0.0032 : 0), -width / 2 + 0.003 + (i / (ribs * 2)) * (width - 0.006)] as const),
-  [r + 0.002, width / 2 - 0.002], [r + 0.002, width / 2], [r * 0.72, width / 2], [r * 0.68, width / 2 - 0.006], [r * 0.34, width / 2 - 0.006], [r * 0.3, width / 2], [0, width / 2],
-] as const
-
-/** Ball joint: housing, rubber boot and threaded stud. */
-const BallJoint = ({ at, axis = 'y', s = 1 }: { at?: V3; axis?: Axis; s?: number }) => (
-  <group position={at} rotation={TURN[axis]} scale={s}>
-    <Turned m="steel" profile={[[0, -0.016], [0.013, -0.016], [0.0175, -0.012], [0.0185, 0], [0.0165, 0.007], [0, 0.007]]} />
-    <Turned m="rubber" profile={[[0.015, 0.006], [0.0185, 0.011], [0.0165, 0.017], [0.011, 0.023], [0.0075, 0.025]]} />
-    <Turned m="steel" profile={[[0.0075, 0.02], [0.0065, 0.034], ...times(12, (i) => [i % 2 ? 0.0052 : 0.006, 0.035 + i * 0.0013] as const), [0.0045, 0.052], [0, 0.052]]} seg={32} />
-  </group>
-)
-
-/** Printed lettering. */
-function Label({ text, size, at, turn, color = '#e8e8e6', font = 'bold 90px Arial, sans-serif', back }: { text: string[]; size: [number, number]; at: V3; turn?: V3; color?: string; font?: string; back?: string }) {
-  const key = text.join('|')
-  const map = useMemo(() => {
-    const canvas = document.createElement('canvas')
-    canvas.width = 768
-    canvas.height = Math.round((768 * size[1]) / size[0])
-    const g = canvas.getContext('2d')!
-    if (back) { g.fillStyle = back; g.fillRect(0, 0, canvas.width, canvas.height) }
-    g.fillStyle = color
-    g.font = font
-    g.textAlign = 'center'
-    g.textBaseline = 'middle'
-    const lines = key.split('|')
-    lines.forEach((line, i) => g.fillText(line, canvas.width / 2, (canvas.height * (i + 0.5)) / lines.length, canvas.width * 0.94))
-    const texture = new THREE.CanvasTexture(canvas)
-    texture.colorSpace = THREE.SRGBColorSpace
-    texture.anisotropy = 8
-    return texture
-  }, [key, size, color, font, back])
-  return <mesh position={at} rotation={turn}><planeGeometry args={size} /><meshStandardMaterial map={map} transparent={!back} roughness={0.45} polygonOffset polygonOffsetFactor={-2} /></mesh>
-}
-
-/** One of the scanned or detailed models. */
-function Real({ name, m, at, turn, flip }: { name: RealName; m?: Finish; at?: V3; turn?: V3; flip?: V3 }) {
-  const object = useMemo(() => {
-    const copy = realScene(name)?.clone(true)
-    if (copy && m) copy.traverse((o) => { if (o instanceof THREE.Mesh) o.material = M[m] })
-    return copy
-  }, [name, m])
-  return object ? <group position={at} rotation={turn} scale={flip}><primitive object={object} /></group> : null
-}
 
 /* Engine. The belt end faces -X, the gearbox end +X, the intake side +Z and the exhaust side -Z. */
 
-const BORES = [-0.135, -0.045, 0.045, 0.135]
-
-const Injector = () => (
+export const Injector = () => (
   <>
     <Turned m="steel" seg={40} profile={[[0, -0.098], [0.0025, -0.097], [0.0036, -0.09], [0.0036, -0.072], [0.0072, -0.069], [0.0072, -0.045], [0.0088, -0.042], [0.0088, -0.006], [0.0112, -0.003], [0.0112, 0.012], [0.0095, 0.015], [0.0095, 0.03], [0, 0.03]]} />
     <Tube r={0.0098} wall={0.004} h={0.0018} at={[0, -0.07, 0]} m="copper" />
@@ -188,14 +24,41 @@ const Injector = () => (
   </>
 )
 
-const GlowPlug = () => (
+export const GlowPlug = () => (
   <Turned m="steel" seg={36} profile={[
     [0, -0.075], [0.0018, -0.074], [0.0024, -0.071], [0.0024, -0.04], [0.004, -0.037], [0.004, -0.02],
     ...times(20, (i) => [i % 2 ? 0.0044 : 0.0051, -0.019 + i * 0.001] as const), [0.0046, 0.003], [0.0046, 0.02], [0.004, 0.022], [0.004, 0.026], [0.0022, 0.027], [0.0022, 0.034], [0.0028, 0.035], [0.0028, 0.04], [0, 0.041],
   ]} />
 )
 
-function Engine() {
+/** Thermostat housing. The radiator and tank hoses both end here, and the pump draws from it. */
+export const Thermostat = () => (
+  <>
+    <Box size={[0.085, 0.07, 0.045]} m="plastic" r={0.012} />
+    <Tube r={0.0185} wall={0.003} h={0.035} at={[0.01, -0.01, 0.036]} axis="z" m="plastic" />
+    <Tube r={0.0125} wall={0.0025} h={0.035} at={[-0.026, 0.015, 0.036]} axis="z" m="plastic" />
+    {([[0.036, 0.028], [-0.036, -0.028], [0.036, -0.028]] as const).map(([x, y]) => <Bolt key={`${x}${y}`} at={[x, y, 0.022]} axis="z" s={0.8} />)}
+    <Row count={4} size={[0.004, 0.072, 0.03]} from={[-0.034, 0, 0.002]} step={[0.0225, 0, 0]} m="plastic" />
+  </>
+)
+
+/** Plastic top cover with its oil filler cap. */
+export const EngineCover = () => (
+  <>
+      <Plate id="engine-cover" m="plastic" at={[0.015, 0, 0.005]} turn={[-Math.PI / 2, 0, 0]} depth={0.034} bevel={0.009} draw={(s) => {
+        s.moveTo(-0.18, -0.085).lineTo(0.15, -0.085).quadraticCurveTo(0.185, -0.08, 0.185, -0.045).lineTo(0.185, 0.06).quadraticCurveTo(0.18, 0.09, 0.14, 0.09)
+        s.lineTo(-0.1, 0.09).quadraticCurveTo(-0.13, 0.09, -0.14, 0.065).lineTo(-0.18, 0.055).quadraticCurveTo(-0.198, 0.05, -0.198, 0.03).lineTo(-0.198, -0.06).quadraticCurveTo(-0.198, -0.085, -0.18, -0.085)
+      }} />
+      <Row count={5} size={[0.28, 0.005, 0.005]} from={[0.01, 0.018, -0.06]} step={[0, 0, 0.014]} m="plastic" />
+      <Box size={[0.13, 0.006, 0.05]} at={[0.075, 0.018, 0.052]} m="gloss" r={0.003} />
+      <Label text={['TDI']} size={[0.1, 0.036]} at={[0.075, 0.0222, 0.052]} turn={[-Math.PI / 2, 0, 0]} color="#cfd2d4" font="italic bold 230px Arial, sans-serif" />
+      <Turned m="plastic" at={[-0.165, -0.003, -0.045]} profile={[[0.02, 0], [0.02, 0.02], [0.025, 0.022], [0.025, 0.036], [0.022, 0.039], [0, 0.039]]} />
+      <Box size={[0.034, 0.008, 0.008]} at={[-0.165, 0.039, -0.045]} m="plastic" r={0.002} />
+  </>
+)
+
+/** The engine from outside. Parts that are shown next to it are left off. */
+export function Engine({ without = [] }: { without?: string[] }) {
   return (
     <>
       {/* Block and sump */}
@@ -218,16 +81,7 @@ function Engine() {
       <Box size={[0.44, 0.012, 0.205]} at={[0, 0.158, 0]} r={0.003} m="machined" />
       <Box size={[0.42, 0.05, 0.18]} at={[0, 0.187, 0]} r={0.016} m="plastic" />
       {times(6, (i) => [1, -1].map((s) => <Bolt key={`${i}${s}`} at={[-0.19 + i * 0.076, 0.165, s * 0.097]} s={0.75} />))}
-      {/* Top cover with sound insulation */}
-      <Plate id="engine-cover" m="plastic" at={[0.015, 0.228, 0.005]} turn={[-Math.PI / 2, 0, 0]} depth={0.034} bevel={0.009} draw={(s) => {
-        s.moveTo(-0.18, -0.085).lineTo(0.15, -0.085).quadraticCurveTo(0.185, -0.08, 0.185, -0.045).lineTo(0.185, 0.06).quadraticCurveTo(0.18, 0.09, 0.14, 0.09)
-        s.lineTo(-0.1, 0.09).quadraticCurveTo(-0.13, 0.09, -0.14, 0.065).lineTo(-0.18, 0.055).quadraticCurveTo(-0.198, 0.05, -0.198, 0.03).lineTo(-0.198, -0.06).quadraticCurveTo(-0.198, -0.085, -0.18, -0.085)
-      }} />
-      <Row count={5} size={[0.28, 0.005, 0.005]} from={[0.01, 0.246, -0.06]} step={[0, 0, 0.014]} m="plastic" />
-      <Box size={[0.13, 0.006, 0.05]} at={[0.075, 0.246, 0.052]} m="gloss" r={0.003} />
-      <Label text={['TDI']} size={[0.1, 0.036]} at={[0.075, 0.2502, 0.052]} turn={[-Math.PI / 2, 0, 0]} color="#cfd2d4" font="italic bold 230px Arial, sans-serif" />
-      <Turned m="plastic" at={[-0.165, 0.225, -0.045]} profile={[[0.02, 0], [0.02, 0.02], [0.025, 0.022], [0.025, 0.036], [0.022, 0.039], [0, 0.039]]} />
-      <Box size={[0.034, 0.008, 0.008]} at={[-0.165, 0.267, -0.045]} m="plastic" r={0.002} />
+      <group position={[0, 0.228, 0]}><EngineCover /></group>
       {/* Fuel rail, pipes and injectors */}
       <Cyl r={0.0115} h={0.3} at={[0, 0.21, 0.118]} axis="x" m="steel" />
       {[-0.15, 0.15].map((x) => <Cyl key={x} r={0.015} h={0.02} at={[x, 0.21, 0.118]} axis="x" m="zinc" seg={6} />)}
@@ -255,7 +109,7 @@ function Engine() {
       <Cyl r={0.026} h={0.33} at={[0, 0.095, -0.15]} axis="x" m="iron" c={0.012} />
       {BORES.map((x) => <Cyl key={x} r={0.02} h={0.06} at={[x, 0.115, -0.125]} axis="z" m="iron" />)}
       {times(8, (i) => <Bolt key={i} at={[-0.16 + i * 0.0457, i % 2 ? 0.138 : 0.1, -0.108]} axis="-z" s={0.75} />)}
-      <Real name="turbo" at={[0.01, 0.0, -0.215]} />
+      {!without.includes('turbo') && <Real name="turbo" at={[0.01, 0.0, -0.215]} />}
       <Pipe points={[[-0.01, 0.075, -0.2], [-0.05, 0.13, -0.19], [-0.07, 0.12, -0.13], [-0.07, 0.03, -0.105]]} r={0.005} m="steel" />
       {/* Timing cover, crank pulley and belt */}
       <Plate id="timing-cover" m="plastic" at={[-0.236, 0.05, 0]} turn={[0, -Math.PI / 2, 0]} depth={0.042} bevel={0.007} draw={(s) => {
@@ -267,17 +121,25 @@ function Engine() {
       <Turned m="painted" axis="-x" at={[-0.275, -0.11, 0]} profile={ribbed(0.074, 0.032, 7)} />
       {circle(6, 0.036).map(([y, z, a]) => <Bolt key={a} at={[-0.284, -0.11 + y, z]} axis="-x" s={0.8} />)}
       <Bolt at={[-0.29, -0.11, 0]} axis="-x" s={1.7} m="steel" />
-      <Real name="alternator" at={[-0.165, 0.0, 0.215]} />
-      <Turned m="steel" axis="-x" at={[-0.262, 0.0, 0.215]} profile={ribbed(0.029, 0.03, 6)} />
-      <Belt wheels={[[0, -0.11, 0.076], [0.215, 0, 0.031]]} width={0.021} x={-0.275} teeth={false} />
+      {!without.includes('alternator') && (
+        <>
+          <Real name="alternator" at={[-0.165, 0.0, 0.215]} />
+          <Turned m="steel" axis="-x" at={[-0.262, 0.0, 0.215]} profile={ribbed(0.029, 0.03, 6)} />
+          <Belt wheels={[[0, -0.11, 0.076], [0.215, 0, 0.031]]} width={0.021} x={-0.275} teeth={false} />
+        </>
+      )}
       {/* Gearbox end, wiring and hoses */}
       <Cyl r={0.136} h={0.014} at={[0.226, -0.075, 0]} axis="x" m="iron" />
       <Tube r={0.139} h={0.01} wall={0.008} at={[0.232, -0.075, 0]} axis="x" m="steel" seg={110} />
       {circle(8, 0.034).map(([y, z, a]) => <Bolt key={a} at={[0.232, -0.075 + y, z]} axis="x" s={0.9} />)}
       <Box size={[0.05, 0.065, 0.09]} at={[0.235, 0.125, 0]} m="plastic" r={0.012} />
-      <Pipe points={[[0.24, 0.135, 0.04], [0.29, 0.14, 0.06], [0.31, 0.12, 0.11], [0.31, 0.09, 0.15]]} r={0.0165} m="rubber" />
-      <Clamp r={0.0168} at={[0.268, 0.139, 0.052]} axis="x" />
-      <Pipe points={[[0.24, 0.115, -0.03], [0.29, 0.11, -0.05], [0.31, 0.07, -0.08], [0.31, 0.0, -0.09]]} r={0.0135} m="rubber" />
+      <Tube r={0.0165} wall={0.0025} h={0.04} at={[0.272, 0.135, 0.02]} axis="x" m="plastic" />
+      <Plug at={[0.235, 0.168, -0.02]} s={0.8} />
+      <group position={[0.19, -0.02, 0.135]}><Thermostat /></group>
+      {/* High-pressure fuel pump behind the timing belt */}
+      <Cyl r={0.032} h={0.07} at={[-0.175, 0.05, 0.12]} axis="x" m="cast" />
+      <Cyl r={0.014} h={0.03} at={[-0.165, 0.09, 0.125]} m="cast" />
+      <Pipe points={[[-0.165, 0.105, 0.125], [-0.165, 0.15, 0.13], [-0.18, 0.19, 0.125], [-0.15, 0.21, 0.118]]} r={0.0036} m="steel" />
       <Pipe points={[[-0.2, 0.2, 0.09], [-0.1, 0.196, 0.142], [0.05, 0.195, 0.145], [0.2, 0.185, 0.12], [0.25, 0.19, 0.03]]} r={0.0085} m="rubber" />
       {[-0.12, 0, 0.12].map((x) => <Tube key={x} r={0.0105} h={0.007} at={[x, 0.196, 0.143]} axis="x" m="plastic" />)}
       <Pipe points={[[0.17, -0.09, 0.112], [0.172, 0.02, 0.125], [0.178, 0.16, 0.112], [0.18, 0.24, 0.11]]} r={0.004} m="steel" />
@@ -286,72 +148,8 @@ function Engine() {
   )
 }
 
-/* Belt drives. Wheels lie in the YZ plane. */
-
-/** Outline of a belt pulled tight around wheels given as z, y and radius. */
-function beltPath(wheels: V3[]) {
-  const points = wheels.flatMap(([z, y, r]) => circle(90, r).map(([a, b]) => [z + a, y + b])).sort((a, b) => a[0] - b[0] || a[1] - b[1])
-  const half = (list: number[][]) => {
-    const out: number[][] = []
-    for (const p of list) {
-      while (out.length > 1 && (out.at(-1)![0] - out.at(-2)![0]) * (p[1] - out.at(-2)![1]) - (out.at(-1)![1] - out.at(-2)![1]) * (p[0] - out.at(-2)![0]) <= 0) out.pop()
-      out.push(p)
-    }
-    return out.slice(0, -1)
-  }
-  const hull = [...half(points), ...half(points.reverse())]
-  const path = new THREE.CurvePath<THREE.Vector2>()
-  hull.forEach((p, i) => { const q = hull[(i + 1) % hull.length]; path.add(new THREE.LineCurve(new THREE.Vector2(p[0], p[1]), new THREE.Vector2(q[0], q[1]))) })
-  return path
-}
-
-function Belt({ wheels, width, x = 0, teeth = true }: { wheels: V3[]; width: number; x?: number; teeth?: boolean }) {
-  const key = JSON.stringify([wheels, width, teeth])
-  const { band, spots } = useMemo(() => {
-    const path = beltPath(JSON.parse(key)[0])
-    const at = (n: number) => times(n, (i) => {
-      const u = i / n
-      const p = path.getPointAt(u)
-      const t = path.getPointAt((u + 0.002) % 1).sub(path.getPointAt((u + 0.998) % 1)).normalize()
-      return { p, out: new THREE.Vector2(t.y, -t.x) }
-    })
-    const ring = at(360)
-    const corners = [[-1, 0.0002], [1, 0.0002], [1, 0.0022], [-1, 0.0022]]
-    const position: number[] = []
-    ring.forEach((_, i) => corners.forEach((_, j) => {
-      const [a, b] = [ring[i], ring[(i + 1) % ring.length]]
-      const [c, d] = [corners[j], corners[(j + 1) % 4]]
-      const v = (s: typeof a, [e, o]: number[]) => [e * width / 2, s.p.y + s.out.y * o, s.p.x + s.out.x * o]
-      position.push(...v(a, c), ...v(b, c), ...v(b, d), ...v(a, c), ...v(b, d), ...v(a, d))
-    }))
-    const g = new THREE.BufferGeometry()
-    g.setAttribute('position', new THREE.Float32BufferAttribute(position, 3))
-    return { band: toCreasedNormals(g, 0.6), spots: at(Math.round(path.getLength() / 0.0085)) }
-  }, [key, width])
-  const ref = useRef<THREE.InstancedMesh>(null)
-  useLayoutEffect(() => {
-    if (!ref.current) return
-    const o = new THREE.Object3D()
-    spots.forEach(({ p, out }, i) => {
-      o.position.set(0, p.y - out.y * 0.0012, p.x - out.x * 0.0012)
-      o.rotation.set(Math.atan2(-out.y, out.x), 0, 0)
-      o.updateMatrix()
-      ref.current!.setMatrixAt(i, o.matrix)
-    })
-    ref.current.instanceMatrix.needsUpdate = true
-    ref.current.computeBoundingBox()
-    ref.current.computeBoundingSphere()
-  }, [spots])
-  return (
-    <group position={[x, 0, 0]}>
-      <mesh geometry={band}><meshStandardMaterial color="#1a1a1a" roughness={0.8} side={THREE.DoubleSide} /></mesh>
-      {teeth && <instancedMesh ref={ref} args={[cached(`tooth${width}`, () => new RoundedBoxGeometry(width, 0.0042, 0.0034, 2, 0.001)), M.rubber, spots.length]} />}
-    </group>
-  )
-}
-
 /** Toothed wheel with cut-outs. */
-const Sprocket = ({ r, teeth, windows = 0, at, m = 'steel' }: { r: number; teeth: number; windows?: number; at: V3; m?: Finish }) => (
+export const Sprocket = ({ r, teeth, windows = 0, at, m = 'steel' }: { r: number; teeth: number; windows?: number; at: V3; m?: Finish }) => (
   <group position={at}>
     <Plate id={`sprocket${r}${teeth}${windows}`} turn={[0, -Math.PI / 2, 0]} depth={0.024} bevel={0.0006} m={m} draw={(s) => {
       times(teeth * 4, (i) => {
@@ -368,32 +166,52 @@ const Sprocket = ({ r, teeth, windows = 0, at, m = 'steel' }: { r: number; teeth
   </group>
 )
 
-const DRIVE: V3[] = [[0, 0.15, 0.06], [0.078, 0.0, 0.041], [0.0, -0.16, 0.031], [-0.066, -0.03, 0.03]]
-function TimingBelt() {
+/** Camshaft, high-pressure pump, crankshaft, coolant pump and tensioner, as z, y and radius. */
+const DRIVE: V3[] = [[0, 0.15, 0.06], [0.078, 0.0, 0.041], [0.0, -0.16, 0.031], [-0.07, -0.03, 0.032], [-0.064, 0.055, 0.0205]]
+export function TimingBelt({ pump = true }: { pump?: boolean }) {
   return (
     <>
       <Belt wheels={DRIVE} width={0.025} />
       <Sprocket r={0.06} teeth={44} windows={5} at={[0, 0.15, 0]} />
       <Sprocket r={0.041} teeth={30} windows={4} at={[0, 0, 0.078]} />
       <Sprocket r={0.031} teeth={22} at={[0, -0.16, 0]} />
-      <group position={[0, -0.03, -0.066]}>
-        <Turned axis="-x" m="machined" profile={[[0.012, -0.013], [0.029, -0.013], [0.03, -0.012], [0.03, 0.012], [0.029, 0.013], [0.024, 0.013], [0.023, 0.009], [0.013, 0.009], [0.012, 0.013]]} />
-        <Cyl r={0.0125} h={0.032} axis="x" m="steel" />
-        <Box size={[0.004, 0.012, 0.045]} at={[-0.016, 0, 0.012]} m="zinc" r={0.001} turn={[0.5, 0, 0]} />
+      {pump && <Sprocket r={0.032} teeth={24} at={[0, -0.03, -0.07]} />}
+      <group position={[0, 0.055, -0.064]}>
+        <Turned axis="-x" m="machined" profile={[[0.009, -0.013], [0.0195, -0.013], [0.0205, -0.012], [0.0205, 0.012], [0.0195, 0.013], [0.016, 0.013], [0.015, 0.009], [0.009, 0.009], [0.009, 0.013]]} />
+        <Cyl r={0.0095} h={0.032} axis="x" m="steel" />
+        <Box size={[0.004, 0.01, 0.038]} at={[-0.016, 0, 0.01]} m="zinc" r={0.001} turn={[0.5, 0, 0]} />
         <Bolt at={[-0.017, 0, 0]} axis="-x" m="steel" />
       </group>
-      <group position={[0.004, 0.055, -0.024]}>
-        <Turned axis="-x" m="plastic" profile={[[0.008, -0.014], [0.021, -0.014], [0.0225, -0.012], [0.0225, 0.012], [0.021, 0.014], [0.008, 0.014]]} />
+      <group position={[0, 0.03, 0.012]}>
+        <Turned axis="-x" m="plastic" profile={[[0.007, -0.014], [0.018, -0.014], [0.0195, -0.012], [0.0195, 0.012], [0.018, 0.014], [0.007, 0.014]]} />
         <Bolt at={[-0.014, 0, 0]} axis="-x" />
       </group>
     </>
   )
 }
 
+/** Coolant pump with a toothed wheel for the timing belt. The wheel faces -X, the impeller dips into the block at +X. */
+export const WaterPump = () => (
+  <>
+    <Sprocket r={0.032} teeth={24} at={[-0.03, 0, 0]} />
+    <Turned axis="x" m="cast" seg={80} profile={[[0, -0.014], [0.02, -0.014], [0.022, -0.012], [0.022, -0.004], [0.037, -0.002], [0.037, 0.006], [0.03, 0.008], [0.029, 0.016], [0, 0.016]]} />
+    <Plate id="pump-flange" m="cast" turn={[0, Math.PI / 2, 0]} at={[0.001, 0, 0]} depth={0.008} bevel={0.0012} draw={(s) => {
+      hullOf([[0, 0.043, 0.011], [0.039, -0.023, 0.011], [-0.039, -0.023, 0.011]]).forEach(([x, y], i) => (i ? s.lineTo(x, y) : s.moveTo(x, y)))
+      s.closePath()
+      ;([[0, 0.043], [0.039, -0.023], [-0.039, -0.023]] as const).forEach(([x, y]) => hole(s, x, y, 0.0045))
+    }} />
+    {([[0.043, 0], [-0.023, 0.039], [-0.023, -0.039]] as const).map(([y, z]) => <Bolt key={`${y}${z}`} at={[-0.003, y, z]} axis="-x" s={0.85} />)}
+    <Turned axis="x" m="blue" at={[0.011, 0, 0]} profile={[[0.0295, -0.002], [0.0315, -0.001], [0.0315, 0.001], [0.0295, 0.002]]} />
+    <Cyl r={0.006} h={0.03} at={[0.026, 0, 0]} axis="x" m="steel" />
+    <Turned axis="x" m="plastic" at={[0.024, 0, 0]} profile={[[0.006, -0.003], [0.026, -0.003], [0.027, -0.002], [0.027, 0], [0.012, 0.002], [0.01, 0.014], [0.006, 0.015]]} />
+    {times(7, (i) => <group key={i} position={[0.03, 0, 0]} rotation={[(i / 7) * Math.PI * 2, 0, 0]}><Box size={[0.012, 0.017, 0.002]} at={[0, 0.0175, 0]} turn={[0.65, 0, 0]} m="plastic" r={0.0008} /></group>)}
+  </>
+)
+
 /* Filters */
 
 /** Folded paper in a round cartridge. */
-function OilFilter() {
+export function OilFilter() {
   return (
     <>
       <Plate id="oil-pleats" m="paper" turn={[Math.PI / 2, 0, 0]} at={[0, -0.012, 0]} depth={0.1} bevel={0} draw={(s) => {
@@ -416,6 +234,24 @@ function OilFilter() {
     </>
   )
 }
+
+/** The filter panel in the lower half of its box. */
+const AirBox = () => (
+  <>
+    <Real name="air" />
+    <Box size={[0.29, 0.006, 0.28]} at={[0, -0.13, 0]} m="plastic" r={0.003} />
+    {[-1, 1].map((s) => (
+      <group key={s}>
+        <Box size={[0.29, 0.1, 0.005]} at={[0, -0.082, s * 0.138]} m="plastic" r={0.002} />
+        <Box size={[0.005, 0.1, 0.28]} at={[s * 0.143, -0.082, 0]} m="plastic" r={0.002} />
+        <Row count={6} size={[0.004, 0.085, 0.004]} from={[-0.11, -0.085, s * 0.142]} step={[0.044, 0, 0]} m="plastic" />
+        {[-0.08, 0.08].map((x) => <Box key={x} size={[0.02, 0.036, 0.004]} at={[x, -0.035, s * 0.144]} m="zinc" r={0.001} />)}
+      </group>
+    ))}
+    <Tube r={0.034} wall={0.003} h={0.05} at={[-0.165, -0.085, 0]} axis="x" m="plastic" />
+    <Tube r={0.03} wall={0.003} h={0.05} at={[0.06, -0.085, 0.16]} axis="z" m="plastic" />
+  </>
+)
 
 const PollenFilter = () => (
   <>
@@ -448,7 +284,7 @@ function Battery() {
   )
 }
 
-const Alternator = () => (
+export const Alternator = () => (
   <>
     <Real name="alternator" />
     <Turned m="steel" axis="-x" at={[-0.082, 0, 0]} profile={ribbed(0.028, 0.026, 6)} />
@@ -456,7 +292,7 @@ const Alternator = () => (
   </>
 )
 
-const Clutch = () => (
+export const Clutch = () => (
   <>
     <group position={[-0.09, 0, 0]}>
       <Turned m="iron" axis="x" profile={[[0.02, -0.014], [0.12, -0.014], [0.128, -0.01], [0.128, 0.012], [0.116, 0.014], [0.112, 0.01], [0.07, 0.01], [0.066, 0.004], [0.02, 0.004], [0.02, -0.014]]} />
@@ -474,23 +310,7 @@ const Clutch = () => (
   </>
 )
 
-const Gearbox = () => (
-  <>
-    <Real name="gearbox" at={[0.33, 0.04, 0.1]} />
-    {([1, -1] as const).map((side) => (
-      <group key={side}>
-        <Real name="cv" at={[side * 0.56, -0.02, -0.06]} turn={side > 0 ? undefined : [0, Math.PI, 0]} />
-        <Cyl r={0.0125} h={side > 0 ? 0.1 : 0.44} at={[side > 0 ? 0.34 : -0.17, -0.02, -0.06]} axis="x" m="steel" />
-        <group position={[side > 0 ? 0.29 : 0.06, -0.02, -0.06]}>
-          <Turned axis={side > 0 ? '-x' : 'x'} m="rubber" at={[side * 0.005, 0, 0]} profile={bellows(0.016, 0.036, 0.055, 5)} />
-        </group>
-        <Cyl r={0.043} h={0.035} at={[side > 0 ? 0.225 : 0.132, -0.02, -0.06]} axis="x" m="steel" />
-      </group>
-    ))}
-  </>
-)
-
-function EgrValve() {
+export function EgrValve() {
   return (
     <>
       <Box size={[0.075, 0.058, 0.055]} r={0.014} m="cast" />
@@ -508,6 +328,7 @@ function EgrValve() {
         hole(s, 0, 0.036, 0.0045)
         hole(s, 0, -0.036, 0.0045)
       }} />
+      <Tube r={0.02} wall={0.003} h={0.024} at={[0.048, -0.004, 0]} axis="x" m="steel" />
       <Tube r={0.0085} h={0.03} wall={0.002} at={[0.02, -0.006, 0.04]} axis="z" m="steel" />
       <Tube r={0.0085} h={0.03} wall={0.002} at={[-0.02, -0.006, 0.04]} axis="z" m="steel" />
     </>
@@ -563,7 +384,7 @@ function Condenser() {
   )
 }
 
-function Compressor() {
+export function Compressor() {
   return (
     <>
       <Turned axis="x" m="cast" profile={[[0, -0.062], [0.052, -0.062], [0.056, -0.056], [0.056, -0.006], [0.0585, -0.004], [0.0585, 0.004], [0.056, 0.006], [0.056, 0.05], [0.052, 0.054], [0, 0.054]]} />
@@ -590,7 +411,7 @@ function Compressor() {
   )
 }
 
-function Starter() {
+export function Starter() {
   return (
     <>
       <Turned axis="x" m="painted" at={[-0.03, 0, 0]} profile={[[0, -0.055], [0.03, -0.055], [0.036, -0.05], [0.036, -0.038], [0.0375, -0.036], [0.0375, 0.05], [0, 0.05]]} />
@@ -632,8 +453,6 @@ function CoolantTank() {
       {([[0.082, 0.03, 0.007], [0.07, -0.046, 0.0125]] as const).map(([x, y, r]) => (
         <group key={y}>
           <Tube r={r} wall={0.002} h={0.034} at={[x, y, 0]} axis="x" m="tank" />
-          <Pipe points={[[x + 0.008, y, 0], [x + 0.04, y, 0], [x + 0.06, y - 0.012, -0.01], [x + 0.068, y - 0.045, -0.03]]} r={r + 0.003} m="rubber" />
-          <Clamp r={r + 0.003} at={[x + 0.018, y, 0]} axis="x" />
         </group>
       ))}
       {([[-0.6, -1], [0.75, -1], [-0.9, 0.7]] as const).map(([x, z]) => { const d = Math.hypot(x, z); return (
@@ -851,7 +670,6 @@ function Caliper() {
       <Turned m="rubber" at={[-0.055, 0.147, 0.022]} profile={[[0.0052, 0], [0.0056, 0.008], [0, 0.011]]} />
       <Cyl r={0.0095} h={0.01} at={[-0.073, 0.112, -0.012]} axis="x" m="zinc" />
       <Bolt at={[-0.078, 0.112, -0.012]} axis="-x" />
-      <Pipe points={[[-0.073, 0.114, -0.018], [-0.076, 0.13, -0.04], [-0.095, 0.15, -0.07], [-0.13, 0.155, -0.09]]} r={0.0058} m="rubber" />
     </>
   )
 }
@@ -909,13 +727,6 @@ const armOutline = (inset: number) => (s: THREE.Shape) => {
   s.moveTo(0.158 - i, -0.018 + i).quadraticCurveTo(0.168 - i, 0, 0.158 - i, 0.018 - i).bezierCurveTo(0.09, 0.03 - i, 0, 0.055 - i, -0.12, 0.082 - i).lineTo(-0.15 + i, 0.078 - i).lineTo(-0.15 + i, 0.046 + i)
   s.bezierCurveTo(-0.08, 0.02 + i, -0.088, -0.06, -0.135 + i, -0.165).lineTo(-0.13 + i, -0.19 + i).lineTo(-0.1 - i, -0.19 + i).bezierCurveTo(-0.04 - i, -0.08, 0.05, -0.035 + i, 0.158 - i, -0.018 + i)
 }
-const Bush = ({ r, h, at, axis }: { r: number; h: number; at: V3; axis: Axis }) => (
-  <group position={at} rotation={TURN[axis]}>
-    <Tube r={r} wall={0.003} h={h} m="steel" />
-    <Turned m="rubber" profile={[[r * 0.42, -h * 0.55], [r * 0.7, -h * 0.5], [r - 0.003, -h * 0.42], [r - 0.003, h * 0.42], [r * 0.7, h * 0.5], [r * 0.42, h * 0.55]]} />
-    <Tube r={r * 0.44} wall={0.003} h={h * 1.25} m="zinc" />
-  </group>
-)
 const ControlArm = () => (
   <>
     <Plate id="arm-base" m="painted" turn={[-Math.PI / 2, 0, 0]} depth={0.006} bevel={0.0015} draw={(s) => { armOutline(0)(s); hole(s, -0.075, 0.02, 0.016); hole(s, 0.03, 0.01, 0.0095); hole(s, -0.075, -0.045, 0.012) }} />
@@ -1011,7 +822,7 @@ const RearAxle = () => (
 /** Models each part needs before it can be drawn. */
 export const NEEDS: Record<string, RealName[]> = {
   engine: ['turbo', 'alternator'], 'spark-plugs': ['spark'], battery: ['battery'], alternator: ['alternator'], 'air-filter': ['air'], radiator: ['radiator'],
-  gearbox: ['gearbox', 'cv'], exhaust: ['muffler'], 'diesel-filter': ['diesel'], turbo: ['turbo'], 'water-pump': ['water-pump'], clutch: ['clutch-disc', 'clutch-cover', 'clutch-bearing'],
+  gearbox: ['cv'], exhaust: ['muffler'], 'diesel-filter': ['diesel'], turbo: ['turbo'], clutch: ['clutch-disc', 'clutch-cover', 'clutch-bearing'],
   rims: ['rim'], tyres: ['tyre'], calipers: ['pads'], 'wheel-hubs': ['knuckle'], 'brake-shoes': ['shoe'],
 }
 
@@ -1023,16 +834,17 @@ export const SPARES: { partId: string; at: V3; el: ReactNode }[] = [
   { partId: 'spark-plugs', at: [ENGINE_X, 0.62, 1.42], el: BORES.map((x) => <Real key={x} name="spark" at={[x, 0, 0]} />) },
   { partId: 'battery', at: [0.42, 0.62, 1.3], el: <Battery /> },
   { partId: 'alternator', at: [-0.33, 0.46, 1.635], el: <Alternator /> },
-  { partId: 'air-filter', at: [0.22, 0.68, 1.5], el: <Real name="air" /> },
+  { partId: 'air-filter', at: [0.22, 0.68, 1.5], el: <AirBox /> },
   { partId: 'radiator', at: [0, 0.45, 1.86], el: <><Real name="radiator" /><group position={[0.002, -0.009, 0.061]}><Core w={0.584} h={0.372} d={0.016} rows={40} /></group></> },
   { partId: 'gearbox', at: [0, 0.32, 1.32], el: <Gearbox /> },
+  { partId: 'gear-lever', at: [0, 0.42, 0.25], el: <GearLever /> },
   { partId: 'exhaust', at: [0, 0.19, 0], el: <Exhaust /> },
   { partId: 'diesel-filter', at: [-0.5, 0.64, 1.36], el: <Real name="diesel" /> },
   { partId: 'turbo', at: [-0.16, 0.46, 1.205], el: <Real name="turbo" /> },
   { partId: 'injectors', at: [ENGINE_X, 0.7, 1.42], el: BORES.map((x) => <group key={x} position={[x, 0, 0]}><Injector /></group>) },
   { partId: 'glow-plugs', at: [ENGINE_X, 0.62, 1.34], el: BORES.map((x) => <group key={x} position={[x, 0, 0]}><GlowPlug /></group>) },
   { partId: 'timing-belt', at: [-0.406, 0.51, 1.42], el: <TimingBelt /> },
-  { partId: 'water-pump', at: [-0.4, 0.47, 1.47], el: <Real name="water-pump" m="cast" /> },
+  { partId: 'water-pump', at: [-0.376, 0.48, 1.35], el: <WaterPump /> },
   { partId: 'oil-filter', at: [-0.19, 0.42, 1.575], el: <OilFilter /> },
   { partId: 'egr-valve', at: [0.1, 0.62, 1.24], el: <EgrValve /> },
   { partId: 'intercooler', at: [0, 0.27, 1.95], el: <Intercooler /> },

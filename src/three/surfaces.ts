@@ -81,6 +81,11 @@ export const M = {
   /** Brake friction material. */
   lining: make('#4a4038', 0.1, 0.95, { bump: 0.0006, density: 900, stain: 0.35 }),
   copper: make('#b8734a', 1, 0.3, { wear: 0.1 }),
+  brass: make('#c9a24d', 0.95, 0.34, { stain: 0.08, wear: 0.1 }),
+  /** Stitched cover around the gear lever. */
+  leather: make('#29282a', 0, 0.62, { bump: 0.0003, density: 700, wear: 0.1 }),
+  /** Marks the pipe, wire or piece that is selected. */
+  picked: make('#8f2bd6', 0.1, 0.35),
   ceramic: make('#efeeea', 0, 0.25),
   heat: make('#8f8478', 0.95, 0.38, { stain: 0.3, wear: 0.15 }),
   blue: make('#1d58a8', 0, 0.42, { bump: 0.0001, density: 1500 }),

@@ -11,11 +11,13 @@ npm run lint
 
 - `src/data/parts.ts`: parts, advice, check intervals and which fuels each part applies to
 - `src/data/assemblies.ts`: which parts work together, in order
+- `src/data/systems.ts`: the pipes, hoses, wires and cables of each assembly, and where they end
+- `src/data/insides.ts`: the pieces inside the engine and the gearbox, with sources
 - `src/data/vento.ts`: the Volkswagen Vento 1.6 TDI manual, with a source for every block
 - `src/lib/status.ts`: works out overdue, due soon and up to date
 - `src/lib/store.ts`: saved cars and logged checks
 - `src/views/`: the screens
-- `src/three/`: the 3D drawing. `Spares.tsx` draws the mechanical parts, `carModel.ts` dresses the body, `CarDrawing.tsx` shows both
+- `src/three/`: the 3D drawing. `Spares.tsx` draws the mechanical parts, `Gearbox.tsx` the gearbox and gear lever, `Insides.tsx` the inner pieces, `Links.tsx` the pipes and wires, `carModel.ts` dresses the body, `CarDrawing.tsx` shows them
 
 ## Credits
 
@@ -34,11 +36,9 @@ The models in `public/models/parts/` are adapted from the ones below, all licens
 - [clutch_bearing_luk](https://sketchfab.com/3d-models/d50408a1d4f94ea3bfca167664cf7ca9) by SCANIMAT
 - [PB179 FUEL FILTER SM](https://sketchfab.com/3d-models/17ef0d92a6f147df91132dc9a1506ed3) by SCANIMAT
 - [Exhuast muffler](https://sketchfab.com/3d-models/3163e0c9ef224901a33568113f62582d) by Silver10211
-- [Transmission 3D Scan](https://sketchfab.com/3d-models/9e12a9e6275e4380ab5d51d047d5ee18) by CIMtech Inc.
 - [CV Joint](https://sketchfab.com/3d-models/5374202ad612455ab0ade980bd507cc0) by StevenVE
 - [Dual-flow Radiator](https://sketchfab.com/3d-models/c636a988e9974ba28b2a4beb6679f589) by Steven Samuel
 - [Volkswagen Rim](https://sketchfab.com/3d-models/c5798e6b29d046c798c38647455dfab2) by PolyTigr
 - [Sparkplug](https://sketchfab.com/3d-models/9be21efd2c134312bdd0833e288c79be) by tok124
 - [Car Tyre](https://sketchfab.com/3d-models/7082e523f27d4c14ae9e76c29ba4ca75) by Anwar Ali
-- [Honda CRV Waterpump](https://sketchfab.com/3d-models/71d65e8fba86493bb467e1d897ec0a96) by onearmnick
 - [Steering Knuckle](https://sketchfab.com/3d-models/bcd4bad5d6b34da7a353907a4512698b) by miketator

@@ -1,10 +1,13 @@
 import { Component, Suspense, use, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from 'react'
 import { Canvas, useFrame, useThree, type ThreeEvent } from '@react-three/fiber'
-import { ArrowRight, Focus, Maximize, Minus, Plus } from 'lucide-react'
+import { ArrowRight, Focus, Minus, Plus, RotateCcw } from 'lucide-react'
 import * as THREE from 'three'
 import { buildBody, carModel } from './carModel'
 import { loadReal } from './realModels'
-import { NEEDS, SPARES } from './Spares'
+import { SYSTEMS } from '../data/systems'
+import { INSIDE_SCENES } from './Insides'
+import { buildLinks, Links, type Resolve } from './Links'
+import { Engine, NEEDS, SPARES } from './Spares'
 import { WHEELS } from './Wheels'
 
 /* oxlint-disable react/immutability -- Three.js objects are mutable by design */
@@ -66,8 +69,11 @@ export interface Turn {
 /** Zoom limits for what is on show, and the zoom that fills the view with the part. */
 export interface Zoom { min: number; max: number; part: number }
 
-/** car: on the drawing. alone: one part fills the view. line: parts side by side, each in its own cell. */
-export type Mode = 'car' | 'alone' | 'line'
+/** car: on the drawing. alone: one part fills the view. line: parts side by side, each in its own cell. linked: joined by their pipes and wires. inside: one part taken to pieces. */
+export type Mode = 'car' | 'alone' | 'line' | 'linked' | 'inside'
+
+/** A label that follows its piece on the screen. */
+export interface Pin { id: string; kind: 'part' | 'link' | 'piece'; mark: string; name: string }
 
 interface Props {
   /** The parts to show in colour, joined with spaces. */
@@ -78,8 +84,17 @@ interface Props {
   cols: number
   turn: RefObject<Turn>
   zoom: RefObject<Zoom>
-  /** The part to zoom in on in line mode. */
+  /** The part to zoom in on when several are shown. */
   current: string
+  /** The assembly, for its pipes and wires. */
+  system: string
+  /** The pipe or inner piece that is selected. */
+  piece: string | null
+  onPiece: (id: string) => void
+  /** How far the inner pieces are pulled apart, from 0 to 1. */
+  open: number
+  /** The label elements, by pin id. */
+  pins: RefObject<Map<string, HTMLElement>>
   /** Called when the starting zoom of a new view is known. */
   onFrame: () => void
   onPick: (partId: string) => void
@@ -101,9 +116,13 @@ interface Mover {
   cell: THREE.Vector3
 }
 
-function Car({ ids, paint, mode, cols, turn, zoom, current, onFrame, onPick }: Props) {
+function Car({ ids, paint, mode, cols, turn, zoom, current, system, piece, onPiece, open, pins, onFrame, onPick }: Props) {
   const alone = mode === 'alone'
   const line = mode === 'line'
+  const linked = mode === 'linked'
+  const inside = mode === 'inside'
+  /** Everything on show is framed, instead of the whole car. */
+  const solo = alone || linked || inside
   const source = use(carModel)
   const body = useMemo(() => buildBody(source), [source])
   const group = useRef<THREE.Group>(null)
@@ -113,9 +132,50 @@ function Car({ ids, paint, mode, cols, turn, zoom, current, onFrame, onPick }: P
   const view = useRef<{ x: number; y: number; z: number; dist: number; az: number; el: number } | null>(null)
   const ring = useRef<THREE.Sprite>(null)
   const movers = useRef<Mover[]>([])
-  /** 0: in the car. 1: in the cells. */
+  /** 0: in the car or closed. 1: in the cells, or pulled apart. */
   const apart = useRef(0)
   const invalidate = useThree((s) => s.invalidate)
+  const scene = inside ? INSIDE_SCENES[ids] : undefined
+  const plan = SYSTEMS[system]
+
+  /** Middle of each body part, which stands in for the origin that the drawn parts have. */
+  const origins = useMemo(() => {
+    const at = new Map<string, THREE.Vector3>()
+    const boxes = new Map<string, THREE.Box3>()
+    body.root.updateWorldMatrix(true, true)
+    body.root.traverse((o) => {
+      const id = o instanceof THREE.Mesh ? partIdOf(o) : null
+      if (id) boxes.set(id, (boxes.get(id) ?? new THREE.Box3()).union(new THREE.Box3().setFromObject(o)))
+    })
+    boxes.forEach((b, id) => at.set(id, b.getCenter(new THREE.Vector3())))
+    ;[...SPARES].reverse().forEach((spare) => at.set(spare.partId, new THREE.Vector3(...spare.at)))
+    return at
+  }, [body])
+
+  const built = useMemo(() => {
+    if (!plan || !(linked || mode === 'car')) return []
+    const shown = ids.split(' ')
+    const resolve: Resolve = ([id, at, out]) => {
+      const p = new THREE.Vector3(...at)
+      const d = new THREE.Vector3(...out).normalize()
+      // A pipe that runs on to something that is not shown arrives from the other side.
+      if (!id) return linked ? { at: p, out: d.negate() } : null
+      if (!shown.includes(id)) return null
+      if (!linked) return { at: p.add(origins.get(id)!), out: d }
+      const [x, y, z, turned = 0] = plan.place[id] ?? [0, 0, 0]
+      return { at: p.applyAxisAngle(UP, turned).add(AT.set(x, y, z)), out: d.applyAxisAngle(UP, turned) }
+    }
+    return buildLinks(mode === 'car' ? plan.links.filter((l) => l.kind !== 'fit') : plan.links, resolve, linked)
+  }, [plan, linked, mode, ids, origins])
+  const joints = useRef<THREE.Group>(null)
+
+  /** Pieces and parts that travel between two places, for the linked and inside views. */
+  const travel = useRef<Traveller[]>([])
+  /** Corners of everything on show when closed and when open. They decide how far back the camera stands. */
+  const corners = useRef<[THREE.Vector3[], THREE.Vector3[]]>([[], []])
+  const middles = useRef<[THREE.Vector3, THREE.Vector3]>([new THREE.Vector3(), new THREE.Vector3()])
+  /** Places that labels point at. */
+  const spots = useRef(new Map<string, { at: THREE.Vector3; with?: Traveller }>())
 
   useLayoutEffect(() => {
     body.paint.forEach((m) => m.color.set(paint))
@@ -132,9 +192,10 @@ function Car({ ids, paint, mode, cols, turn, zoom, current, onFrame, onPick }: P
     group.current!.traverse((mesh) => {
       if (!(mesh instanceof THREE.Mesh) || mesh === floor.current) return
       const partId = partIdOf(mesh)
-      const picked = !!partId && picks.includes(partId)
+      const extra = !!partId?.startsWith('#')
+      const picked = !!partId && (extra || (!inside && picks.includes(partId)))
       const spare = SPARE_IDS.has(partId ?? '')
-      const sketch = !spare || marked(mesh, 'sketch')
+      const sketch = !extra && (!spare || marked(mesh, 'sketch'))
       if (sketch) {
         if (!REAL.has(mesh)) REAL.set(mesh, mesh.material)
         // A picked wheel is replaced by its detailed model.
@@ -147,7 +208,7 @@ function Car({ ids, paint, mode, cols, turn, zoom, current, onFrame, onPick }: P
       mesh.renderOrder = picked ? 11 : 0
       mesh.castShadow = picked && !(mesh.material as THREE.Material).transparent
       mesh.receiveShadow = picked
-      if (!picked) return
+      if (!picked || extra) return
       const own = new THREE.Box3().setFromObject(mesh)
       boxes.get(partId)!.union(own)
       if (picks.length === 1 && !marked(mesh, 'repeat')) single.union(own)
@@ -175,6 +236,73 @@ function Car({ ids, paint, mode, cols, turn, zoom, current, onFrame, onPick }: P
     const size = Math.max(0.03, single.getSize(AT).length() / 2)
     const close = THREE.MathUtils.clamp(0.95 / (size * 1.5), 1, 9)
     zoom.current = mode === 'car' ? { min: 1, max: Math.max(3, close * 1.8), part: close } : { min: alone ? 0.7 : 1, max: alone ? 6 : 3.5, part: 1 }
+    travel.current = []
+    spots.current.clear()
+    if (inside && scene) {
+      g.az = scene.az
+      g.el = scene.el
+      const across = new THREE.Vector3(Math.cos(scene.az), 0, -Math.sin(scene.az))
+      group.current!.traverse((o) => {
+        const placed = o.userData.partId === '#piece' && scene.pieces.find((p) => p.id === o.userData.pieceId)
+        if (!placed) return
+        const from = new THREE.Vector3(...placed.at)
+        // The open place is where the middle of the piece goes, so that uneven pieces still line up.
+        o.position.set(0, 0, 0)
+        o.updateWorldMatrix(true, true)
+        const own = new THREE.Box3().setFromObject(o)
+        const to = across.clone().multiplyScalar(placed.to[0]).setY(placed.to[1]).sub(own.getCenter(new THREE.Vector3()))
+        const one: Traveller = { id: placed.id, object: o, from: { p: from, q: o.quaternion.clone() }, to: { p: to, q: o.quaternion.clone() }, box: own }
+        travel.current.push(one)
+        spots.current.set(placed.id, { at: own.getCenter(new THREE.Vector3()), with: one })
+      })
+    }
+    if (linked && plan) {
+      g.az = plan.az
+      g.el = plan.el
+      picks.forEach((id) => {
+        const origin = origins.get(id)!
+        const [x, y, z, turned = 0] = plan.place[id] ?? [0, 0, 0]
+        const q = new THREE.Quaternion().setFromAxisAngle(UP, turned)
+        group.current!.traverse((o) => {
+          if (o.userData.partId !== id || o.userData.sketch) return
+          const own = new THREE.Box3().setFromObject(o)
+          const to = o.position.clone().sub(origin).applyQuaternion(q).add(new THREE.Vector3(x, y, z))
+          travel.current.push({ id, object: o, from: { p: o.position.clone(), q: o.quaternion.clone() }, to: { p: to, q: q.clone().multiply(o.quaternion) }, box: own.translate(AT.copy(o.position).negate()) })
+        })
+      })
+    }
+    if (inside || linked) {
+      const boxesAt = [new THREE.Box3(), new THREE.Box3()]
+      corners.current = [[], []]
+      const measure = (k: 0 | 1) => {
+        group.current!.updateWorldMatrix(true, true)
+        travel.current.forEach((t) => {
+          const b = new THREE.Box3().setFromObject(t.object)
+          boxesAt[k].union(b)
+          corners.current[k].push(...cornersOf(b))
+          if (linked && k === 1) {
+            const known = spots.current.get(t.id)
+            const low = b.getCenter(new THREE.Vector3()).setY(b.min.y)
+            if (known) known.at.lerp(low, 0.5).setY(Math.min(known.at.y, low.y))
+            else spots.current.set(t.id, { at: low })
+          }
+        })
+      }
+      travel.current.forEach((t) => { t.object.position.copy(t.from.p); t.object.quaternion.copy(t.from.q) })
+      measure(0)
+      travel.current.forEach((t) => { t.object.position.copy(t.to.p); t.object.quaternion.copy(t.to.q) })
+      measure(1)
+      if (linked) {
+        const b = new THREE.Box3().setFromObject(joints.current!)
+        if (!b.isEmpty()) { boxesAt[1].union(b); corners.current[1].push(...cornersOf(b)) }
+        Object.entries(plan?.names ?? {}).forEach(([id, p]) => spots.current.set(id, { at: new THREE.Vector3(...p) }))
+        built.forEach(({ link, middle }) => spots.current.set(`link-${link.id}`, { at: middle }))
+      }
+      boxesAt.forEach((b, k) => b.getCenter(middles.current[k]))
+      g.radius = boxesAt[1].getSize(AT).length() / 2
+      const small = 0.12
+      zoom.current = { min: 0.7, max: 9, part: THREE.MathUtils.clamp(g.radius / (small * 3.2), 1.5, 4) }
+    }
     // Small parts start closer, with enough of the car around them to see where they are.
     turn.current = { yaw: 0, pitch: 0, x: 0, y: 0, zoom: mode === 'car' && picks.length === 1 ? (size < 0.26 ? 2.2 : size < 0.6 ? 1.5 : 1) : 1 }
     onFrame()
@@ -188,14 +316,15 @@ function Car({ ids, paint, mode, cols, turn, zoom, current, onFrame, onPick }: P
       return { objects, from, half: boxes.get(id)!.getSize(new THREE.Vector3()).multiplyScalar(0.5), yaw: id === 'fuel-tank' ? 0.45 : -lookFrom(from), id, cell: new THREE.Vector3() }
     })
     invalidate()
-    return () => movers.current.forEach((m) => m.objects.forEach(({ object, position, quaternion, scale }) => {
+    const moved = travel.current
+    return () => { moved.forEach((t) => { t.object.position.copy(t.from.p); t.object.quaternion.copy(t.from.q) }); movers.current.forEach((m) => m.objects.forEach(({ object, position, quaternion, scale }) => {
       object.position.copy(position)
       object.quaternion.copy(quaternion)
       object.scale.copy(scale)
-    }))
-  }, [body, ids, alone, line, mode, turn, zoom, onFrame, invalidate])
+    })) }
+  }, [body, ids, alone, line, linked, inside, scene, plan, built, origins, mode, turn, zoom, onFrame, invalidate])
 
-  useEffect(() => invalidate(), [current, invalidate])
+  useEffect(() => invalidate(), [current, piece, open, invalidate])
 
   useFrame(({ camera, size }, delta) => {
     const g = goal.current
@@ -233,19 +362,36 @@ function Car({ ids, paint, mode, cols, turn, zoom, current, onFrame, onPick }: P
         }
       })
     }
+    if (inside || linked) {
+      apart.current = damp(apart.current, inside ? open : 1)
+      const k = apart.current
+      travel.current.forEach(({ object, from: a, to: b }) => {
+        object.position.lerpVectors(a.p, b.p, k)
+        object.quaternion.slerpQuaternions(a.q, b.q, k)
+      })
+      if (joints.current) joints.current.visible = k > 0.985
+      g.center.lerpVectors(middles.current[0], middles.current[1], k)
+      const spot = piece ? spots.current.get(linked ? `link-${piece}` : piece) : linked ? spots.current.get(current) : undefined
+      if (!spot) g.focus.copy(g.center)
+      else {
+        g.focus.copy(spot.at)
+        if (spot.with) g.focus.add(spot.with.object.position)
+      }
+    }
     const az = line ? 0 : g.az + turn.current.yaw
     const { zoom: near, x: panX, y: panY } = turn.current
     const el = line ? 0 : THREE.MathUtils.clamp(g.el + turn.current.pitch, -0.5, 1.4)
     const [cos, sin] = [Math.abs(Math.cos(az)), Math.abs(Math.sin(az))]
     // Half the outline as seen from this angle.
-    const halfWidth = alone ? (cos * g.half.x + sin * g.half.z) * 1.08 : cos * 0.9 + sin * 2.2 + 0.2
+    const halfWidth = solo ? (cos * g.half.x + sin * g.half.z) * 1.08 : cos * 0.9 + sin * 2.2 + 0.2
     const deep = sin * g.half.x + cos * g.half.z
-    const halfHeight = alone ? (g.half.y * Math.cos(el) + deep * Math.abs(Math.sin(el))) * 1.1 : 1.02
-    const fit = line ? 1 / FOV_TAN : Math.max(halfWidth / (FOV_TAN * aspect), halfHeight / FOV_TAN) + (alone ? deep * 0.8 : 0)
+    const halfHeight = solo ? (g.half.y * Math.cos(el) + deep * Math.abs(Math.sin(el))) * 1.1 : 1.02
+    const fit = line ? 1 / FOV_TAN : inside || linked ? distanceFor(corners.current, apart.current, middles.current, az, el, aspect) : Math.max(halfWidth / (FOV_TAN * aspect), halfHeight / FOV_TAN) + (alone ? deep * 0.8 : 0)
     // Zooming in on the car also moves towards the part.
     const part = line ? movers.current.find((m) => m.id === current)?.cell : alone ? g.center : g.focus
+    const base = linked || inside ? g.center : AT.set(0, MIDDLE, 0)
     const near01 = alone ? 1 : THREE.MathUtils.smoothstep(near, 1, 2)
-    const aim = AIM.set(0, MIDDLE, 0).lerp(part ?? AIM, near01)
+    const aim = AIM.copy(base).lerp(part ?? AIM, near01)
     const half = fit * FOV_TAN
     const next = {
       x: damp(from?.x ?? 0, aim.x + Math.cos(az) * panX * half - Math.sin(az) * Math.sin(el) * panY * half),
@@ -268,6 +414,35 @@ function Car({ ids, paint, mode, cols, turn, zoom, current, onFrame, onPick }: P
       camera.far = next.dist + 20
       camera.updateProjectionMatrix()
     }
+    // Labels follow their pieces.
+    if (inside || linked) {
+      camera.updateMatrixWorld()
+      const ready = apart.current > 0.35
+      const taken: [x: number, y: number, half: number][] = []
+      // Pipes come first, because a part is still easy to match when its name moves down a little.
+      const order = linked ? [...pins.current].sort(([a], [b]) => Number(b.startsWith('link-')) - Number(a.startsWith('link-'))) : [...pins.current]
+      order.forEach(([id, el]) => {
+        const spot = spots.current.get(id)
+        if (!spot || !ready) { el.style.visibility = 'hidden'; return }
+        AT.copy(spot.at)
+        if (spot.with) AT.applyQuaternion(spot.with.object.quaternion).add(spot.with.object.position)
+        AT.project(camera)
+        el.style.visibility = Math.abs(AT.x) > 1.02 || Math.abs(AT.y) > 1.02 ? 'hidden' : 'visible'
+        const half = (el.firstElementChild as HTMLElement).offsetWidth / 2 + 2
+        const x = THREE.MathUtils.clamp(((AT.x + 1) / 2) * size.width, half, size.width - half)
+        let y = ((1 - AT.y) / 2) * size.height + (linked && !id.startsWith('link-') ? 21 : 0)
+        if (linked) {
+          const step = id.startsWith('link-') ? -26 : 31
+          for (let tries = 0; tries < 12; tries++) {
+            const hit = taken.find((t) => Math.abs(t[0] - x) < t[2] + half && Math.abs(t[1] - y) < Math.abs(step))
+            if (!hit) break
+            y = hit[1] + step * 1.01
+          }
+          taken.push([x, y, half])
+        }
+        el.style.transform = `translate(${x}px, ${y}px)`
+      })
+    }
     // The main light hangs above the viewer's left shoulder, and its shadows are fitted to the part.
     const lamp = light.current!
     const reach = line ? Math.max(aspect, 1) * 1.1 : g.radius * (alone ? 1.9 : 1.05)
@@ -289,15 +464,21 @@ function Car({ ids, paint, mode, cols, turn, zoom, current, onFrame, onPick }: P
     const hit = e.intersections.find((i) => i.object.visible)
     e.stopPropagation()
     const id = hit && partIdOf(hit.object)
-    if (id && e.delta <= 5) onPick(id)
+    if (!id || e.delta > 5) return
+    if (id.startsWith('#')) {
+      const inner = pieceIdOf(hit.object)
+      if (inner && mode !== 'car') onPiece(inner)
+    } else onPick(id)
   }
 
   return (
-    <group ref={group} onClick={alone ? undefined : onClick}>
+    <group ref={group} onClick={onClick}>
       <primitive object={body.root} />
       {WHEELS.map((wheel, i) => <group key={i} position={wheel.at} userData={{ partId: wheel.partId, sketch: true }}>{wheel.el}</group>)}
-      {SPARES.map((spare, i) => ids.split(' ').includes(spare.partId) && (mode === 'car' || !REPEATS.has(spare))
-        && <group key={`${ids} ${mode} ${i}`} position={spare.at} userData={{ partId: spare.partId, repeat: REPEATS.has(spare) }}>{spare.el}</group>)}
+      {scene && <group key={ids}>{scene.pieces.map((p) => <group key={p.id} userData={{ partId: '#piece', pieceId: p.id }}>{p.el}</group>)}</group>}
+      <group ref={joints}><Links key={`${ids} ${mode} ${system}`} built={built} selected={piece} /></group>
+      {!inside && SPARES.map((spare, i) => ids.split(' ').includes(spare.partId) && (mode === 'car' || !REPEATS.has(spare))
+        && <group key={`${ids} ${mode} ${i}`} position={spare.at} userData={{ partId: spare.partId, repeat: REPEATS.has(spare) }}>{spare.partId === 'engine' ? <Engine without={ids.split(' ')} /> : spare.el}</group>)}
       <directionalLight ref={light} intensity={2.1} castShadow shadow-mapSize={[2048, 2048]} shadow-radius={5} shadow-bias={-0.0004} />
       <mesh ref={floor} rotation={[-Math.PI / 2, 0, 0]} renderOrder={11} receiveShadow raycast={() => null}>
         <planeGeometry />
@@ -312,6 +493,29 @@ function Car({ ids, paint, mode, cols, turn, zoom, current, onFrame, onPick }: P
     </group>
   )
 }
+interface Traveller { id: string; object: THREE.Object3D; from: Spot; to: Spot; box: THREE.Box3 }
+interface Spot { p: THREE.Vector3; q: THREE.Quaternion }
+
+const pieceIdOf = (object: THREE.Object3D): string | null => {
+  for (let o: THREE.Object3D | null = object; o; o = o.parent) if (o.userData.pieceId) return o.userData.pieceId
+  return null
+}
+
+const cornersOf = (b: THREE.Box3) => [0, 1, 2, 3, 4, 5, 6, 7].map((i) => new THREE.Vector3(i & 1 ? b.max.x : b.min.x, i & 2 ? b.max.y : b.min.y, i & 4 ? b.max.z : b.min.z))
+
+/** The nearest the camera can stand with every corner in view. */
+function distanceFor(corners: [THREE.Vector3[], THREE.Vector3[]], k: number, middles: [THREE.Vector3, THREE.Vector3], az: number, el: number, aspect: number) {
+  const back = new THREE.Vector3(Math.sin(az) * Math.cos(el), Math.sin(el), Math.cos(az) * Math.cos(el))
+  const right = new THREE.Vector3(Math.cos(az), 0, -Math.sin(az))
+  const up = new THREE.Vector3().crossVectors(back, right)
+  const [closed, open] = corners.map((points, i) => points.reduce((far, p) => {
+    AT.copy(p).sub(middles[i])
+    const near = AT.dot(back)
+    return Math.max(far, near + Math.abs(AT.dot(right)) / (FOV_TAN * aspect), near + Math.abs(AT.dot(up)) / FOV_TAN)
+  }, 0.1))
+  return THREE.MathUtils.lerp(closed, open, k) * 1.05
+}
+
 const ONE_POINT = new Float32Array(3)
 const AT = new THREE.Vector3()
 const AIM = new THREE.Vector3()
@@ -388,7 +592,8 @@ function bestCols(count: number, width: number, height: number) {
   return best
 }
 
-interface DrawingProps extends Omit<Props, 'turn' | 'cols' | 'zoom' | 'onFrame'> {
+interface DrawingProps extends Omit<Props, 'turn' | 'cols' | 'zoom' | 'onFrame' | 'pins'> {
+  labels: Pin[]
   label: string
   /** The names to put under the parts in line mode, in the same order as the ids. */
   names: { id: string; name: string }[]
@@ -396,7 +601,7 @@ interface DrawingProps extends Omit<Props, 'turn' | 'cols' | 'zoom' | 'onFrame'>
   flow: boolean
 }
 
-export default function CarDrawing({ label, names, current, flow, ids, mode, paint, onPick }: DrawingProps) {
+export default function CarDrawing({ label, labels, names, current, flow, ids, mode, paint, system, piece, onPiece, open, onPick }: DrawingProps) {
   const stage = useRef<HTMLDivElement>(null)
   const [size, setSize] = useState({ width: 700, height: 500 })
   useLayoutEffect(() => {
@@ -407,15 +612,16 @@ export default function CarDrawing({ label, names, current, flow, ids, mode, pai
     return () => watch.disconnect()
   }, [])
   /** What is drawn now. It changes once the models of the next part have arrived. */
-  const [shown, setShown] = useState<{ ids: string; mode: Mode } | null>(null)
+  const [shown, setShown] = useState<{ ids: string; mode: Mode; system: string } | null>(null)
+  const pins = useRef(new Map<string, HTMLElement>())
   const [missing, setMissing] = useState(false)
   useEffect(() => {
     let wanted = true
-    const show = (failed: boolean) => { if (wanted) { setMissing(failed); setShown({ ids, mode }) } }
-    loadReal([...new Set(ids.split(' ').flatMap((id) => NEEDS[id] ?? []))]).then(() => show(false), () => show(true))
+    const show = (failed: boolean) => { if (wanted) { setMissing(failed); setShown({ ids, mode, system }) } }
+    loadReal([...new Set(mode === 'inside' ? INSIDE_SCENES[ids].needs : ids.split(' ').flatMap((id) => NEEDS[id] ?? []))]).then(() => show(false), () => show(true))
     return () => { wanted = false }
-  }, [ids, mode])
-  const ready = shown?.ids === ids && shown.mode === mode
+  }, [ids, mode, system])
+  const ready = shown?.ids === ids && shown.mode === mode && shown.system === system
   const line = mode === 'line'
   const cols = bestCols(names.length, size.width, size.height)
   const rows = Math.ceil(names.length / cols)
@@ -458,6 +664,14 @@ export default function CarDrawing({ label, names, current, flow, ids, mode, pai
     redraw.current()
   }
 
+  // Choosing an inner piece moves in on it.
+  useEffect(() => {
+    if (mode !== 'inside') return
+    Object.assign(turn.current, { x: 0, y: 0 })
+    zoomTo(piece ? Math.max(turn.current.zoom, limits.current.part) : 1)
+    redraw.current()
+  }, [piece, mode, zoomTo])
+
   // Added by hand, because React's own wheel and touch listeners cannot stop the page from moving.
   useEffect(() => {
     const el = stage.current!
@@ -492,11 +706,12 @@ export default function CarDrawing({ label, names, current, flow, ids, mode, pai
       <div className="zoom" role="group" aria-label="Zoom">
         <button type="button" aria-label="Zoom in" title="Zoom in" disabled={level.zoom >= level.max} onClick={() => zoomTo(turn.current.zoom * 1.4)}><Plus /></button>
         <button type="button" aria-label="Zoom out" title="Zoom out" disabled={level.zoom <= level.min} onClick={() => zoomTo(turn.current.zoom / 1.4)}><Minus /></button>
-        {mode === 'car' && level.part > 1.05 && <button type="button" aria-label="Zoom to the part" title="Zoom to the part" onClick={() => frame(level.part)}><Focus /></button>}
-        <button type="button" aria-label={mode === 'car' ? 'Show the whole car' : 'Show everything'} title={mode === 'car' ? 'Show the whole car' : 'Show everything'} onClick={() => frame(1)}><Maximize /></button>
+        {(mode === 'car' || (piece && (mode === 'inside' || mode === 'linked'))) && level.part > 1.05 && <button type="button" aria-label="Zoom to the part" title="Zoom to the part" onClick={() => frame(level.part)}><Focus /></button>}
+        <button type="button" aria-label={mode === 'car' ? 'Show the whole car' : 'Show everything'} title={mode === 'car' ? 'Show the whole car' : 'Show everything'} onClick={() => { Object.assign(turn.current, { yaw: 0, pitch: 0 }); frame(1) }}><RotateCcw /></button>
       </div>
+    <div className="stage-box">
     <div
-      ref={stage} style={line && size.width < 520 ? { height: rows * 170 } : undefined}
+      ref={stage} style={line && size.width < 520 ? { height: rows * 170, minHeight: rows * 170 } : undefined}
       className="stage" role="application" tabIndex={0} aria-label={`${label}. Use the arrow keys to turn it, and plus and minus to zoom.`}
       onPointerDown={(e) => { last.current = { x: e.clientX, y: e.clientY } }}
       onPointerMove={(e) => {
@@ -523,9 +738,26 @@ export default function CarDrawing({ label, names, current, flow, ids, mode, pai
         <Canvas shadows="percentage" frameloop="demand" dpr={[1, 2]} camera={{ fov: 28, near: 0.05, far: 60 }} gl={{ antialias: true, alpha: true, toneMapping: THREE.NeutralToneMapping }}>
           <Redraw api={redraw} />
           <Studio />
-          {shown && <Suspense fallback={null}><Car ids={shown.ids} mode={shown.mode} paint={paint} current={current} cols={cols} turn={turn} zoom={limits} onFrame={onFrame} onPick={onPick} /></Suspense>}
+          {shown && <Suspense fallback={null}><Car ids={shown.ids} mode={shown.mode} system={shown.system} paint={paint} current={current} piece={piece} onPiece={onPiece} open={open} pins={pins} cols={cols} turn={turn} zoom={limits} onFrame={onFrame} onPick={onPick} /></Suspense>}
         </Canvas>
       </Boundary>
+    </div>
+      {ready && labels.length > 0 && (
+        // The same list is next to the drawing, so these are for the mouse only.
+        <div className="pins" aria-hidden="true">
+          {labels.map((pin) => {
+            const id = pin.kind === 'link' ? `link-${pin.id}` : pin.id
+            const chosen = pin.kind === 'part' ? !piece && pin.id === current : pin.id === piece
+            return (
+              <div key={id} ref={(el) => { if (el) pins.current.set(id, el); else pins.current.delete(id) }} data-kind={pin.kind} style={{ visibility: 'hidden' }}>
+                <button type="button" tabIndex={-1} data-on={chosen || undefined} title={pin.name} onClick={() => (pin.kind === 'part' ? onPick(pin.id) : onPiece(pin.id))}>
+                  <b>{pin.mark}</b>{(pin.kind === 'part' || chosen) && <span>{pin.name}</span>}
+                </button>
+              </div>
+            )
+          })}
+        </div>
+      )}
     </div>
       {!ready && <p className="stage-load" role="status">Loading the 3D part</p>}
       {ready && missing && <p className="stage-load" role="status">Some 3D parts could not load. Check your connection and select the part again.</p>}

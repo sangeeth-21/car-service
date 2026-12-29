@@ -19,7 +19,6 @@ export const CREDITS: Record<string, Credit[]> = {
   engine: [ALTERNATOR, TURBO],
   exhaust: [{ title: 'Exhuast muffler', by: 'Silver10211', uid: '3163e0c9ef224901a33568113f62582d' }],
   gearbox: [
-    { title: 'Transmission 3D Scan', by: 'CIMtech Inc.', uid: '9e12a9e6275e4380ab5d51d047d5ee18' },
     { title: 'CV Joint', by: 'StevenVE', uid: '5374202ad612455ab0ade980bd507cc0' },
   ],
   radiator: [{ title: 'Dual-flow Radiator', by: 'Steven Samuel', uid: 'c636a988e9974ba28b2a4beb6679f589' }],
@@ -27,12 +26,5 @@ export const CREDITS: Record<string, Credit[]> = {
   'spark-plugs': [{ title: 'Sparkplug', by: 'tok124', uid: '9be21efd2c134312bdd0833e288c79be' }],
   turbo: [TURBO],
   tyres: [{ title: 'Car Tyre', by: 'Anwar Ali', uid: '7082e523f27d4c14ae9e76c29ba4ca75' }],
-  'water-pump': [{ title: 'Honda CRV Waterpump', by: 'onearmnick', uid: '71d65e8fba86493bb467e1d897ec0a96' }],
   'wheel-hubs': [{ title: 'Steering Knuckle', by: 'miketator', uid: 'bcd4bad5d6b34da7a353907a4512698b' }],
-}
-
-/** Where the model clearly comes from a different car. */
-export const DIFFERS: Record<string, string> = {
-  gearbox: 'The gearbox housing is scanned from an automatic gearbox. The Vento has a 5-speed manual that looks different.',
-  'water-pump': 'This pump is scanned from a Honda CR-V. The VW pump is driven by the timing belt and looks different.',
 }

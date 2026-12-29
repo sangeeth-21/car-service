@@ -20,7 +20,7 @@ const TABS = [
   { id: 'history', label: 'History' },
 ]
 
-/** Routes: #cars, #cars/vento-1-6-tdi/<section>, #cars/<car id>/<tab>, #parts, #parts/assemblies and #parts/<part id>/<car id>/<assembly id>. */
+/** Routes: #cars, #cars/vento-1-6-tdi/<section>, #cars/<car id>/<tab>, #parts, #parts/assemblies and #parts/<part id>/<car id>/<assembly id or inside>. */
 const readRoute = () => {
   const [root, page, tab, view] = location.hash.slice(1).split('/')
   return { root, page, tab, view }
@@ -85,7 +85,7 @@ export default function App() {
       </aside>
 
       <main ref={main} tabIndex={-1}>
-        {shownPart && shownCar ? <PartOnCar part={shownPart} car={shownCar} assembly={assembliesOf(shownPart.id, shownCar.fuel).find((a) => a.id === view)} /> : onParts ? <Parts key={page} cars={cars} byAssembly={page === 'assemblies'} /> : page === VENTO_ID ? <Manual sectionId={tab} /> : car ? (
+        {shownPart && shownCar ? <PartOnCar part={shownPart} car={shownCar} assembly={assembliesOf(shownPart.id, shownCar.fuel).find((a) => a.id === view)} inside={view === 'inside'} /> : onParts ? <Parts key={page} cars={cars} byAssembly={page === 'assemblies'} /> : page === VENTO_ID ? <Manual sectionId={tab} /> : car ? (
           <>
             <a className="back" href="#cars"><ArrowLeft />Cars</a>
             <header className="page-head">
